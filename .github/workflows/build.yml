@@ -1,0 +1,192 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: 8.7 }
+      - name: Generate project and build
+        run: |
+          mkdir -p app/src/main/java/com/ton/cachecleaner
+          cat > settings.gradle.kts <<'EOF0'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "CacheCleaner"
+          include(":app")
+          EOF0
+          cat > build.gradle.kts <<'EOF1'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF1
+          cat > gradle.properties <<'EOF2'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          EOF2
+          cat > app/build.gradle.kts <<'EOF3'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.ton.cachecleaner"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.ton.cachecleaner"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("dev.rikka.shizuku:api:13.1.5")
+              implementation("dev.rikka.shizuku:provider:13.1.5")
+          }
+          EOF3
+          cat > app/src/main/AndroidManifest.xml <<'EOF4'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:label="Cache Cleaner"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <provider
+                      android:name="rikka.shizuku.ShizukuProvider"
+                      android:authorities="${applicationId}.shizuku"
+                      android:enabled="true"
+                      android:exported="true"
+                      android:multiprocess="false"
+                      android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+              </application>
+          </manifest>
+          EOF4
+          cat > app/src/main/java/com/ton/cachecleaner/MainActivity.kt <<'EOF5'
+          package com.ton.cachecleaner
+
+          import android.app.Activity
+          import android.content.pm.PackageManager
+          import android.os.Bundle
+          import android.os.Environment
+          import android.os.StatFs
+          import android.view.Gravity
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import rikka.shizuku.Shizuku
+          import kotlin.concurrent.thread
+
+          class MainActivity : Activity() {
+
+              private lateinit var status: TextView
+              private lateinit var log: TextView
+              private lateinit var button: Button
+
+              private val permListener = Shizuku.OnRequestPermissionResultListener { _, _ -> refresh() }
+              private val binderListener = Shizuku.OnBinderReceivedListener { runOnUiThread { refresh() } }
+              private val deadListener = Shizuku.OnBinderDeadListener { runOnUiThread { refresh() } }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(48, 96, 48, 48)
+                  }
+                  root.addView(TextView(this).apply { text = "🧹 Cache Cleaner"; textSize = 26f })
+                  status = TextView(this).apply { textSize = 16f; setPadding(0, 32, 0, 32) }
+                  root.addView(status)
+                  button = Button(this).apply { text = "ล้างแคชทุกแอป"; setOnClickListener { onButton() } }
+                  root.addView(button)
+                  log = TextView(this).apply { textSize = 14f; gravity = Gravity.START; setPadding(0, 32, 0, 0) }
+                  root.addView(ScrollView(this).apply { addView(log) })
+                  setContentView(root)
+
+                  Shizuku.addRequestPermissionResultListener(permListener)
+                  Shizuku.addBinderReceivedListenerSticky(binderListener)
+                  Shizuku.addBinderDeadListener(deadListener)
+              }
+
+              override fun onResume() { super.onResume(); refresh() }
+
+              override fun onDestroy() {
+                  Shizuku.removeRequestPermissionResultListener(permListener)
+                  Shizuku.removeBinderReceivedListener(binderListener)
+                  Shizuku.removeBinderDeadListener(deadListener)
+                  super.onDestroy()
+              }
+
+              private fun ready() = Shizuku.pingBinder() &&
+                  Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+
+              private fun refresh() {
+                  status.text = when {
+                      !Shizuku.pingBinder() -> "ยังไม่พบ Shizuku — เปิดแอป Shizuku แล้วกด Start ก่อนนะคะ"
+                      Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED -> "กดปุ่มด้านล่างเพื่ออนุญาต Shizuku ค่ะ"
+                      else -> "พร้อมใช้งานค่ะ ✅"
+                  }
+                  button.text = if (ready()) "ล้างแคชทุกแอป" else "อนุญาต Shizuku"
+              }
+
+              private fun onButton() {
+                  if (!Shizuku.pingBinder()) { refresh(); return }
+                  if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+                      Shizuku.requestPermission(0); return
+                  }
+                  button.isEnabled = false
+                  log.text = "กำลังล้างแคช..."
+                  thread {
+                      val before = freeBytes()
+                      val out = try { runShell("pm trim-caches 999999999999") } catch (e: Exception) { "error: ${e.message}" }
+                      val freed = (freeBytes() - before).coerceAtLeast(0)
+                      runOnUiThread {
+                          log.text = "เสร็จแล้วค่ะ 🎉\nพื้นที่ที่ได้คืน ≈ ${fmt(freed)}\n\n$out"
+                          button.isEnabled = true
+                      }
+                  }
+              }
+
+              private fun freeBytes(): Long {
+                  val s = StatFs(Environment.getDataDirectory().path)
+                  return s.availableBytes
+              }
+
+              private fun fmt(b: Long): String = when {
+                  b >= 1L shl 30 -> "%.2f GB".format(b / (1L shl 30).toDouble())
+                  b >= 1L shl 20 -> "%.1f MB".format(b / (1L shl 20).toDouble())
+                  else -> "$b B"
+              }
+
+              // Shizuku.newProcess is private in API 13+, so call it via reflection.
+              private fun runShell(cmd: String): String {
+                  val m = Shizuku::class.java.getDeclaredMethod(
+                      "newProcess", Array<String>::class.java, Array<String>::class.java, String::class.java
+                  )
+                  m.isAccessible = true
+                  val p = m.invoke(null, arrayOf("sh", "-c", cmd), null, null) as Process
+                  val text = p.inputStream.bufferedReader().readText() + p.errorStream.bufferedReader().readText()
+                  p.waitFor()
+                  return text.trim()
+              }
+          }
+          EOF5
+          gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CacheCleaner-debug
+          path: app/build/outputs/apk/debug/app-debug.apk
